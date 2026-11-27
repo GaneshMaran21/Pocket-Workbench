@@ -1,0 +1,8 @@
+.tools/
+.gradle/
+**/build/
+local.properties
+*.jks
+.idea/
+app/src/main/jniLibs/
+artifacts/*.apk

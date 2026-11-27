@@ -1,0 +1,32 @@
+[
+  {
+    "package": "codex",
+    "version": "0.172.0",
+    "url": "https://packages.termux.dev/apt/termux-main/pool/main/c/codex/codex_0.172.0_x86_64.deb",
+    "sha256": "7dd121b01311d87f9b910c4410136a76aa59eb506c65370eec081e77e4135758"
+  },
+  {
+    "package": "libc++",
+    "version": "30",
+    "url": "https://packages.termux.dev/apt/termux-main/pool/main/libc/libc++/libc++_30_x86_64.deb",
+    "sha256": "c9bcd9a8067a19c9c0e4893a72d314a2e37d6b67ce8dd05c67b9bbacad044b4f"
+  },
+  {
+    "package": "openssl",
+    "version": "1:3.6.5",
+    "url": "https://packages.termux.dev/apt/termux-main/pool/main/o/openssl/openssl_1:3.6.5_x86_64.deb",
+    "sha256": "540f144592d23d35672976e175ede1b5d8cf464f153f646df5d4e6dcd8491a15"
+  },
+  {
+    "package": "zlib",
+    "version": "1.4",
+    "url": "https://packages.termux.dev/apt/termux-main/pool/main/z/zlib/zlib_1.4_x86_64.deb",
+    "sha256": "55ab8f16e492d6ed03c2e2bf701af52cf54a313442dd7adedd3d6f3e3eba2e4f"
+  },
+  {
+    "package": "ca-certificates",
+    "version": "1:2026.11.05-1",
+    "url": "https://packages.termux.dev/apt/termux-main/pool/main/c/ca-certificates/ca-certificates_1:2026.11.05-1_all.deb",
+    "sha256": "12fc350fc5ad638338b06b04835bce897615f8c93f96d30ac396cdb39b850c6b"
+  }
+]
