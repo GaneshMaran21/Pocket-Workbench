@@ -9,7 +9,10 @@ A native Kotlin / Jetpack Compose Android app designed for an on-phone coding ag
 Implemented:
 
 - Native neutral interface inspired by ChatGPT, with Light, Dark, and System appearance options that persist between launches. Uses Android's native sans-serif typography, not a copied proprietary font.
-- Chat, conversation drawer, workspace, and settings screens.
+- Chat, searchable and renamable local conversation history, workspace, and settings screens.
+- A private app data root with a project catalog, global settings, and isolated project folders for chats, workspace files, assets, and Codex authentication/runtime state.
+- Runtime-advertised model and reasoning-effort selectors; each project's choice is saved locally and applied to new turns only.
+- First-launch migration of existing local conversations, workspace files, and Codex home into a default project; original files are retained as a safety copy.
 - Prompt suggestions, draft retention when sending is unavailable, selectable messages, fenced code rendering, and copy controls.
 - Local conversation persistence using atomic writes on an IO dispatcher.
 - Local file creation and text preview, with filename validation and preview size limits.
@@ -63,6 +66,14 @@ Build the optimized phone APK with `./tools/build.ps1 -Tasks @('assembleRelease'
 `runtime/RpcClient.kt` starts `libcodex.so` from Android's installed native library directory and communicates over stdio. It never connects to a remote task host. The ABI-specific native executable and dependencies are packaged under `app/src/main/jniLibs/<abi>/` with license notices and provenance records. The ARM64 ELF load segments use 16 KB alignment.
 
 The launcher supplies a private Codex home, Android's system shell, TLS certificates, and the dependency search path. Code Mode is disabled because its helper discovery expects a different install layout. The app requests the upstream workspace sandbox and does not silently replace it with `danger-full-access`. Android's app sandbox is the outer boundary; desktop-equivalent command isolation has not been established.
+
+## Private project storage
+
+App data is kept under `filesDir/pocket-workbench/`. The project catalog and appearance settings live at the root; each project has a stable folder under `projects/<project-id>/` containing `conversations.json`, `workspace/`, `assets/`, and `codex-home/`. The Codex executable remains packaged in the APK's native library directory, while project-specific authentication and runtime state stay inside that project's folder. Shared runtime support files are stored under the app root.
+
+The model picker queries the local app-server's `model/list` response after the runtime starts. It shows only non-hidden models and reasoning efforts advertised for the signed-in account; selections are sent as the app-server `turn/start` `model` and `effort` parameters. Per-project settings are saved in that project's `settings.json`. A selection affects new turns, not turns already in progress.
+
+On upgrade, the first initialization copies the prior app-wide conversations, workspace, and Codex home into a default `My Project`. The source files are not deleted; the project catalog is committed only after the copy completes, so an interrupted migration can be retried without losing the originals. Project switching is disabled while the runtime or a task is active to prevent writes from crossing project boundaries.
 
 The next release gate is a real-device test that completes supported device-code authentication, runs a model-backed task, reads/writes a test workspace, exercises approvals, and recovers gracefully from background termination. Emulator-only checks do not establish that these workflows are reliable on every phone.
 
