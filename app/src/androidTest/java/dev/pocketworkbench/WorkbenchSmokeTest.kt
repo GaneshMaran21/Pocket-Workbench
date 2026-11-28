@@ -21,6 +21,41 @@ class WorkbenchSmokeTest {
         compose.onNode(hasSetTextAction()).assertTextContains("Help me build a new project. My idea is ")
     }
 
+    @Test fun conversationHistoryCanBeSearchedAndRenamed() {
+        val repository = (compose.activity.application as WorkbenchApp).repository
+        compose.waitUntil(5_000) { repository.state.value.loaded }
+        val original = repository.state.value.chat
+        val chat = original ?: run {
+            compose.runOnIdle { repository.newChat() }
+            repository.state.value.chat
+        } ?: error("Could not create a conversation for the history test")
+        val originalTitle = chat.title
+        val searchedTitle = "History search ${System.currentTimeMillis()}"
+        val renamedTitle = "Renamed history ${System.currentTimeMillis()}"
+        try {
+            compose.runOnIdle { repository.renameChat(chat.id, searchedTitle) }
+            compose.onNodeWithContentDescription("Open conversations").performClick()
+            compose.onNodeWithTag("conversation-search").performTextInput(searchedTitle)
+            compose.onNodeWithText(searchedTitle).assertIsDisplayed()
+            compose.onNodeWithContentDescription("Options for $searchedTitle").performClick()
+            compose.onNodeWithText("Rename").performClick()
+            compose.onNodeWithTag("rename-conversation-title").performTextReplacement(renamedTitle)
+            compose.onNodeWithText("Save").performClick()
+            compose.onNodeWithText(renamedTitle).assertIsDisplayed()
+        } finally {
+            compose.runOnIdle { repository.renameChat(chat.id, originalTitle) }
+        }
+    }
+
+    @Test fun projectPickerShowsPrivateDefaultProject() {
+        compose.waitUntil(5_000) {
+            (compose.activity.application as WorkbenchApp).repository.state.value.loaded
+        }
+        compose.onNodeWithContentDescription("Open conversations").performClick()
+        compose.onNodeWithTag("project-picker").assertIsDisplayed()
+        compose.onNodeWithText("My Project").assertIsDisplayed()
+    }
+
     @Test fun canCreateAndReadLocalFile() {
         val filename = "test-${System.currentTimeMillis()}.md"
         compose.onNodeWithText("Workspace").performClick()

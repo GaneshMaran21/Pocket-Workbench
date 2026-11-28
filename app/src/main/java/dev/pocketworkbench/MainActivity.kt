@@ -50,6 +50,7 @@ import dev.pocketworkbench.runtime.AgentService
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 
 private val Ink: Color @Composable get() = MaterialTheme.colorScheme.background
 private val Panel: Color @Composable get() = MaterialTheme.colorScheme.surfaceVariant
@@ -62,8 +63,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val repository = (application as WorkbenchApp).repository
+        val appSettings = AppSettingsStore(File(filesDir, "pocket-workbench"))
         val preferences = getSharedPreferences("appearance", MODE_PRIVATE)
-        val initialTheme = preferences.getString("theme", "System") ?: "System"
+        var appSettingsReadFailed = false
+        val savedTheme = try { appSettings.readTheme() } catch (error: Exception) {
+            appSettingsReadFailed = true
+            repository.showError("Could not read app settings from private storage. ${error.message ?: ""}".trim())
+            null
+        }
+        val initialTheme = savedTheme ?: (preferences.getString("theme", "System") ?: "System")
+        if (savedTheme == null && !appSettingsReadFailed) try { appSettings.writeTheme(initialTheme) } catch (error: Exception) {
+            repository.showError("Could not save app settings to private storage. ${error.message ?: ""}".trim())
+        }
         val systemDark = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK == android.content.res.Configuration.UI_MODE_NIGHT_YES
         applySystemBars(initialTheme == "Dark" || (initialTheme == "System" && systemDark))
         setContent {
@@ -76,6 +87,8 @@ class MainActivity : ComponentActivity() {
                 Workbench(repository, appearance) { selection ->
                     appearance = selection
                     preferences.edit().putString("theme", selection).apply()
+                    try { appSettings.writeTheme(selection) }
+                    catch (error: Exception) { repository.showError("Could not save app settings. ${error.message ?: ""}".trim()) }
                 }
             }
         }
@@ -117,9 +130,16 @@ private fun Workbench(repository: WorkbenchRepository, appearance: String, onApp
     val drawer = rememberDrawerState(DrawerValue.Closed)
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var draft by rememberSaveable(state.saved.selected) { mutableStateOf("") }
+    var historyQuery by rememberSaveable { mutableStateOf("") }
+    var renameTarget by remember { mutableStateOf<Chat?>(null) }
+    var showProjectDialog by rememberSaveable { mutableStateOf(false) }
+    var projectMenuExpanded by remember { mutableStateOf(false) }
     var filePreview by remember { mutableStateOf<Pair<String, String>?>(null) }
     var fileEdit by remember { mutableStateOf<Pair<String, String>?>(null) }
     var newFile by remember { mutableStateOf(false) }
+    val visibleChats = remember(state.saved.chats, historyQuery) {
+        state.saved.chats.filter { it.matchesSearch(historyQuery) }
+    }
     val context = LocalContext.current
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     val startRuntime: () -> Unit = {
@@ -133,25 +153,106 @@ private fun Workbench(repository: WorkbenchRepository, appearance: String, onApp
         ModalDrawerSheet(drawerContainerColor = Ink, modifier = Modifier.width(310.dp)) {
             Column(Modifier.fillMaxSize().padding(20.dp)) {
                 Brand()
-                Spacer(Modifier.height(28.dp))
-                Button(onClick = { repository.newChat(); tab = 0; scope.launch { drawer.close() } }, enabled = state.loaded, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                Spacer(Modifier.height(20.dp))
+                Box {
+                    Surface(
+                        color = Panel,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, Line),
+                        modifier = Modifier.fillMaxWidth().clickable { projectMenuExpanded = true }.testTag("project-picker")
+                    ) {
+                        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.FolderOpen, null, tint = Accent, modifier = Modifier.size(20.dp))
+                            Column(Modifier.weight(1f).padding(start = 11.dp)) {
+                                Text(state.projects.firstOrNull { it.id == state.selectedProjectId }?.name ?: "Loading projects", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(if (state.projectLoading) "Opening project…" else "Private project", fontSize = 11.sp, color = Muted, modifier = Modifier.padding(top = 3.dp))
+                            }
+                            Icon(Icons.Outlined.ExpandMore, "Choose project", tint = Muted)
+                        }
+                    }
+                    DropdownMenu(expanded = projectMenuExpanded, onDismissRequest = { projectMenuExpanded = false }) {
+                        state.projects.forEach { project ->
+                            DropdownMenuItem(
+                                text = { Text(project.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                leadingIcon = { if (project.id == state.selectedProjectId) Icon(Icons.Outlined.Check, null) },
+                                enabled = !state.connected && !state.connecting && state.activeChat == null && !state.projectLoading,
+                                onClick = {
+                                    projectMenuExpanded = false
+                                    repository.selectProject(project.id)
+                                    tab = 0
+                                    scope.launch { drawer.close() }
+                                }
+                            )
+                        }
+                        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                        DropdownMenuItem(
+                            text = { Text("New project") },
+                            leadingIcon = { Icon(Icons.Outlined.Add, null) },
+                            enabled = !state.connected && !state.connecting && state.activeChat == null && !state.projectLoading,
+                            onClick = {
+                                projectMenuExpanded = false
+                                showProjectDialog = true
+                                scope.launch { drawer.close() }
+                            }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = { repository.newChat(); tab = 0; scope.launch { drawer.close() } }, enabled = state.loaded && !state.projectLoading && state.activeChat == null, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                     Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("New conversation")
                 }
                 Spacer(Modifier.height(28.dp)); Eyebrow("YOUR CONVERSATIONS")
                 Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = historyQuery,
+                    onValueChange = { historyQuery = it },
+                    modifier = Modifier.fillMaxWidth().testTag("conversation-search"),
+                    placeholder = { Text("Search conversations", fontSize = 13.sp) },
+                    leadingIcon = { Icon(Icons.Outlined.Search, null, Modifier.size(18.dp), tint = Muted) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Line, unfocusedBorderColor = Line,
+                        focusedTextColor = Paper, unfocusedTextColor = Paper,
+                        focusedContainerColor = Panel, unfocusedContainerColor = Panel
+                    )
+                )
+                Spacer(Modifier.height(12.dp))
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (state.saved.chats.isEmpty()) item { Text("Your ideas start here.\nCreate your first conversation.", color = Muted, fontSize = 14.sp, lineHeight = 22.sp, modifier = Modifier.padding(vertical = 12.dp)) }
-                    items(state.saved.chats, key = { it.id }) { chat ->
-                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(if (chat.id == state.saved.selected) Panel else Color.Transparent)
-                            .clickable { repository.selectChat(chat.id); tab = 0; scope.launch { drawer.close() } }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.AutoMirrored.Outlined.Chat, null, Modifier.size(18.dp), tint = if (chat.id == state.saved.selected) Accent else Muted)
-                            Spacer(Modifier.width(12.dp)); Text(chat.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                    if (state.saved.chats.isEmpty()) {
+                        item { Text("Your ideas start here.\nCreate your first conversation.", color = Muted, fontSize = 14.sp, lineHeight = 22.sp, modifier = Modifier.padding(vertical = 12.dp)) }
+                    } else if (visibleChats.isEmpty()) {
+                        item { Text("No matching conversations.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 12.dp)) }
+                    }
+                    items(visibleChats, key = { it.id }) { chat ->
+                        var menuExpanded by remember(chat.id) { mutableStateOf(false) }
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(if (chat.id == state.saved.selected) Panel else Color.Transparent), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.weight(1f).clickable { repository.selectChat(chat.id); tab = 0; scope.launch { drawer.close() } }
+                                    .padding(start = 14.dp, top = 14.dp, bottom = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.Chat, null, Modifier.size(18.dp), tint = if (chat.id == state.saved.selected) Accent else Muted)
+                                Spacer(Modifier.width(12.dp)); Text(chat.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                            }
+                            Box {
+                                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(40.dp)) {
+                                    Icon(Icons.Outlined.MoreVert, "Options for ${chat.title}", Modifier.size(18.dp), tint = Muted)
+                                }
+                                DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("Rename") },
+                                        leadingIcon = { Icon(Icons.Outlined.Edit, null) },
+                                        onClick = { menuExpanded = false; renameTarget = chat }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
                 HorizontalDivider(color = Line); Spacer(Modifier.height(16.dp))
-                Text("Stored on this phone", color = Muted, fontSize = 12.sp)
-                Text("Pocket Workbench · Preview", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
+                Text("App data stays private on this phone", color = Muted, fontSize = 12.sp)
+                Text(state.appRootPath, color = Muted, fontSize = 10.sp, lineHeight = 14.sp, modifier = Modifier.padding(top = 6.dp))
             }
         }
     }) {
@@ -159,10 +260,13 @@ private fun Workbench(repository: WorkbenchRepository, appearance: String, onApp
             Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Outlined.Menu, "Open conversations") }
                 Column(Modifier.weight(1f).padding(start = 6.dp)) {
-                    Text(when (tab) { 1 -> "Workspace"; 2 -> "Settings"; else -> "Pocket Workbench" }, fontWeight = FontWeight.Medium, fontSize = 18.sp)
+                    Text(when (tab) { 1 -> "Workspace"; 2 -> "Settings"; else -> state.chat?.title ?: "Pocket Workbench" }, fontWeight = FontWeight.Medium, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (tab == 0) Text(state.projects.firstOrNull { it.id == state.selectedProjectId }?.name ?: "Private project", color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Surface(color = Panel, shape = CircleShape, onClick = { tab = 2 }) {
-                    Icon(Icons.Outlined.PersonOutline, "Account and settings", Modifier.padding(11.dp).size(20.dp), tint = Accent)
+                if (tab == 0) {
+                    IconButton(onClick = { repository.newChat() }, enabled = state.loaded && !state.projectLoading && state.activeChat == null) {
+                        Icon(Icons.Outlined.Add, "New conversation", tint = Accent)
+                    }
                 }
             }
         }, bottomBar = {
@@ -185,8 +289,18 @@ private fun Workbench(repository: WorkbenchRepository, appearance: String, onApp
                     }
                 }
                 when (tab) {
-                    0 -> ChatScreen(state, repository.runtimeBundled, draft, { draft = it }, { if (repository.send(draft)) draft = "" }, repository::cancel, { tab = 2 })
-                    1 -> WorkspaceScreen(state.files, { newFile = true }, { name -> scope.launch {
+                    0 -> ChatScreen(
+                        state,
+                        repository.runtimeBundled,
+                        draft,
+                        { draft = it },
+                        { if (repository.send(draft)) draft = "" },
+                        repository::cancel,
+                        { tab = 2 },
+                        repository::selectModel,
+                        repository::selectReasoningEffort
+                    )
+                    1 -> WorkspaceScreen(state.files, state.projects.firstOrNull { it.id == state.selectedProjectId }, state.projectPath, state.workspacePath, state.assetsPath, { newFile = true }, { name -> scope.launch {
                         try { filePreview = name to repository.readFile(name) }
                         catch (error: Exception) { repository.showError(error.message ?: "Could not read file") }
                     } })
@@ -212,6 +326,26 @@ private fun Workbench(repository: WorkbenchRepository, appearance: String, onApp
             confirmButton = { TextButton(onClick = { repository.approve(approval, true) }) { Text("Allow once") } },
             dismissButton = { TextButton(onClick = { repository.approve(approval, false) }) { Text("Decline") } })
     }
+    renameTarget?.let { chat ->
+        var title by rememberSaveable(chat.id) { mutableStateOf(chat.title) }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename conversation") },
+            text = {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { if (it.length <= 80) title = it },
+                    label = { Text("Conversation title") },
+                    modifier = Modifier.fillMaxWidth().testTag("rename-conversation-title"),
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(enabled = title.isNotBlank(), onClick = { repository.renameChat(chat.id, title); renameTarget = null }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } }
+        )
+    }
     filePreview?.let { (name, content) ->
         AlertDialog(onDismissRequest = { filePreview = null }, title = { Text(name) },
             text = { SelectionContainer { Text(content.ifEmpty { "Empty file" }, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) } },
@@ -231,6 +365,10 @@ private fun Workbench(repository: WorkbenchRepository, appearance: String, onApp
             dismissButton = { TextButton(enabled = !saving, onClick = { fileEdit = null }) { Text("Cancel") } })
     }
     if (newFile) NewFileDialog(onDismiss = { newFile = false }) { name, content -> repository.createNote(name, content); newFile = false }
+    if (showProjectDialog) NewProjectDialog(
+        onDismiss = { showProjectDialog = false },
+        onCreate = { name -> repository.createProject(name); showProjectDialog = false }
+    )
 }
 
 @Composable
@@ -253,7 +391,17 @@ private fun Brand() {
 private fun Eyebrow(text: String) { Text(text, fontSize = 10.sp, letterSpacing = 1.6.sp, fontWeight = FontWeight.SemiBold, color = Muted) }
 
 @Composable
-private fun ChatScreen(state: WorkbenchState, runtimeBundled: Boolean, draft: String, onDraft: (String) -> Unit, onSend: () -> Unit, onStop: () -> Unit, onSetup: () -> Unit) {
+private fun ChatScreen(
+    state: WorkbenchState,
+    runtimeBundled: Boolean,
+    draft: String,
+    onDraft: (String) -> Unit,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+    onSetup: () -> Unit,
+    onModelSelected: (String) -> Unit,
+    onReasoningSelected: (String) -> Unit
+) {
     val messages = state.chat?.messages.orEmpty()
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -268,9 +416,9 @@ private fun ChatScreen(state: WorkbenchState, runtimeBundled: Boolean, draft: St
         if (messages.isEmpty()) {
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 24.dp, vertical = 20.dp)) {
                 item {
-                    Spacer(Modifier.height(58.dp))
-                    Text("What can I help\nyou build?", fontSize = 30.sp, lineHeight = 37.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                    Spacer(Modifier.height(36.dp))
+                    Spacer(Modifier.height(28.dp))
+                    Text("What can I help\nyou build?", fontSize = 29.sp, lineHeight = 36.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                    Spacer(Modifier.height(24.dp))
                 }
                 item { Suggestion("Build something new", "Start with an idea", Icons.Outlined.AddBox) { onDraft("Help me build a new project. My idea is ") } }
                 item { Suggestion("Understand my code", "Find the how and why", Icons.Outlined.DataObject) { onDraft("Explore the files in my workspace and explain how the project works.") } }
@@ -300,6 +448,28 @@ private fun ChatScreen(state: WorkbenchState, runtimeBundled: Boolean, draft: St
         Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
             Surface(shape = RoundedCornerShape(24.dp), color = Panel, border = BorderStroke(1.dp, Line)) {
                 Column(Modifier.padding(8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ModelPicker(
+                            state.modelOptions,
+                            state.selectedModelId,
+                            connected = state.connected,
+                            enabled = state.connected && !state.modelLoading && state.activeChat == null,
+                            loading = state.modelLoading,
+                            onSelected = onModelSelected,
+                            modifier = Modifier.weight(1.25f)
+                        )
+                        ReasoningPicker(
+                            state.modelOptions.firstOrNull { it.id == state.selectedModelId },
+                            state.selectedEffortId,
+                            enabled = state.connected && !state.modelLoading && state.activeChat == null,
+                            onSelected = onReasoningSelected,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                     TextField(value = draft, onValueChange = { if (it.length <= 32_000) onDraft(it) }, placeholder = { Text("Ask anything about your project", color = Muted, fontSize = 15.sp) },
                         modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 5,
                         colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent, focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, cursorColor = Accent))
@@ -314,14 +484,121 @@ private fun ChatScreen(state: WorkbenchState, runtimeBundled: Boolean, draft: St
                     }
                 }
             }
+            Text("Model and thinking level apply to new turns · supported options come from your on-device runtime", color = Muted, fontSize = 9.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 5.dp))
             Text(if (state.connected) "Runs on your phone · AI requires internet" else if (runtimeBundled) "Start your engine in Settings to begin" else "UI preview · Agent runtime setup is pending", color = Muted, fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp))
         }
     }
 }
 
 @Composable
+private fun ModelPicker(
+    models: List<AvailableModel>,
+    selectedModelId: String?,
+    connected: Boolean,
+    enabled: Boolean,
+    loading: Boolean,
+    onSelected: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val selected = models.firstOrNull { it.id == selectedModelId }
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier) {
+        TextButton(
+            onClick = { expanded = true },
+            enabled = enabled && models.isNotEmpty(),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().testTag("model-picker")
+        ) {
+            Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(16.dp), tint = if (enabled && models.isNotEmpty()) Accent else Muted)
+            Text(
+                when {
+                    selected != null -> selected.displayName
+                    loading -> "Loading models"
+                    !connected -> "Start runtime to load models"
+                    models.isEmpty() -> "Runtime default"
+                    else -> "Choose model"
+                },
+                Modifier.weight(1f).padding(start = 6.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                fontSize = 12.sp
+            )
+            Icon(Icons.Outlined.ExpandMore, null, Modifier.size(17.dp), tint = Muted)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            models.forEach { model ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(model.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                            if (model.description.isNotBlank()) Text(model.description, maxLines = 2, overflow = TextOverflow.Ellipsis, color = Muted, fontSize = 11.sp, lineHeight = 15.sp)
+                        }
+                    },
+                    leadingIcon = { if (model.id == selectedModelId) Icon(Icons.Outlined.Check, null) },
+                    onClick = { expanded = false; onSelected(model.id) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReasoningPicker(
+    model: AvailableModel?,
+    selectedEffortId: String?,
+    enabled: Boolean,
+    onSelected: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val selected = model?.reasoningOptions?.firstOrNull { it.id == selectedEffortId }
+    var expanded by remember(model?.id) { mutableStateOf(false) }
+    Box(modifier) {
+        TextButton(
+            onClick = { expanded = true },
+            enabled = enabled && model?.reasoningOptions?.isNotEmpty() == true,
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().testTag("reasoning-picker")
+        ) {
+            Text("Thinking", fontSize = 11.sp, color = Muted)
+            Text(
+                selected?.id?.displayEffortName() ?: "Default",
+                Modifier.weight(1f).padding(start = 5.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                fontSize = 12.sp
+            )
+            Icon(Icons.Outlined.ExpandMore, null, Modifier.size(17.dp), tint = Muted)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            model?.reasoningOptions.orEmpty().forEach { effort ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(effort.id.displayEffortName(), fontSize = 14.sp)
+                            if (effort.description.isNotBlank()) Text(effort.description, maxLines = 2, color = Muted, fontSize = 11.sp, lineHeight = 15.sp)
+                        }
+                    },
+                    leadingIcon = { if (effort.id == selectedEffortId) Icon(Icons.Outlined.Check, null) },
+                    onClick = { expanded = false; onSelected(effort.id) }
+                )
+            }
+        }
+    }
+}
+
+private fun String.displayEffortName(): String = when (lowercase()) {
+    "low" -> "Low"
+    "medium" -> "Medium"
+    "high" -> "High"
+    "xhigh" -> "Extra high"
+    "max" -> "Maximum"
+    "ultra" -> "Ultra"
+    else -> replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+}
+
+@Composable
 private fun Suggestion(title: String, subtitle: String, icon: ImageVector, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(RoundedCornerShape(18.dp)).border(1.dp, Line, RoundedCornerShape(18.dp)).clickable(onClick = onClick).padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(16.dp)).border(1.dp, Line, RoundedCornerShape(16.dp)).clickable(onClick = onClick).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(icon, null, Modifier.size(21.dp), tint = Accent)
         Column(Modifier.weight(1f).padding(start = 14.dp)) {
             Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium)
@@ -366,16 +643,32 @@ private fun MessageCard(message: Message) {
 }
 
 @Composable
-private fun WorkspaceScreen(files: List<String>, onNew: () -> Unit, onFile: (String) -> Unit) {
+private fun WorkspaceScreen(
+    files: List<String>,
+    project: Project?,
+    projectPath: String,
+    workspacePath: String,
+    assetsPath: String,
+    onNew: () -> Unit,
+    onFile: (String) -> Unit
+) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            Eyebrow("YOUR PHONE, YOUR PROJECTS")
-            Text("Room to create.", fontSize = 30.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 12.dp))
-            Text("Files here stay in the app's private workspace.", color = Muted, fontSize = 13.sp, lineHeight = 21.sp, modifier = Modifier.padding(top = 10.dp, bottom = 24.dp))
+            Eyebrow("PRIVATE PROJECT STORAGE")
+            Text(project?.name ?: "Project", fontSize = 30.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 12.dp))
+            Text("Chats, workspace files, assets, and Codex state are stored in this project's private folder.", color = Muted, fontSize = 13.sp, lineHeight = 21.sp, modifier = Modifier.padding(top = 10.dp, bottom = 24.dp))
             Surface(color = Panel, shape = RoundedCornerShape(20.dp), border = BorderStroke(1.dp, Line)) {
-                Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Outlined.FolderOpen, null, tint = Accent, modifier = Modifier.size(30.dp))
-                    Column(Modifier.weight(1f).padding(start = 16.dp)) { Text("Phone workspace", fontWeight = FontWeight.Medium); Text("${files.size} files · App storage", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 5.dp)) }
+                Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.FolderOpen, null, tint = Accent, modifier = Modifier.size(26.dp))
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) { Text("Project folder", fontWeight = FontWeight.Medium); Text("${files.size} workspace files · Private app storage", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 5.dp)) }
+                    }
+                    HorizontalDivider(color = Line)
+                    StoragePath("Project", projectPath)
+                    StoragePath("Conversations", if (projectPath.isBlank()) "" else File(projectPath, "conversations.json").absolutePath)
+                    StoragePath("Workspace", workspacePath)
+                    StoragePath("Assets", assetsPath)
+                    StoragePath("Codex state", if (projectPath.isBlank()) "" else File(projectPath, "codex-home").absolutePath)
                 }
             }
             Row(Modifier.fillMaxWidth().padding(top = 24.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -398,6 +691,41 @@ private fun WorkspaceScreen(files: List<String>, onNew: () -> Unit, onFile: (Str
             }
         }
     }
+}
+
+@Composable
+private fun StoragePath(label: String, path: String) {
+    Column {
+        Text(label, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = Muted)
+        SelectionContainer {
+            Text(path.ifBlank { "Preparing private storage…" }, fontSize = 10.sp, lineHeight = 14.sp, color = Muted, modifier = Modifier.padding(top = 3.dp))
+        }
+    }
+}
+
+@Composable
+private fun NewProjectDialog(onDismiss: () -> Unit, onCreate: (String) -> Unit) {
+    var name by rememberSaveable { mutableStateOf("") }
+    val cleanName = name.trim()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Create project") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("A new private folder will be created for this project's chats, files, assets, and runtime state.", fontSize = 13.sp, lineHeight = 20.sp, color = Muted)
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { if (it.length <= 60 && it.none(Char::isISOControl)) name = it },
+                    label = { Text("Project name") },
+                    placeholder = { Text("My project") },
+                    modifier = Modifier.fillMaxWidth().testTag("new-project-name"),
+                    singleLine = true
+                )
+            }
+        },
+        confirmButton = { TextButton(enabled = cleanName.isNotEmpty(), onClick = { onCreate(cleanName) }) { Text("Create project") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
 }
 
 @Composable

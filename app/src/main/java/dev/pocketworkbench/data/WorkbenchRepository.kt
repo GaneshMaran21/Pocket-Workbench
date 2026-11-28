@@ -5,6 +5,8 @@ import dev.pocketworkbench.runtime.RpcClient
 import dev.pocketworkbench.runtime.RuntimeEnvironment
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -16,7 +18,12 @@ data class WorkbenchState(
     val account: String? = null, val activeChat: String? = null, val turnId: String? = null,
     val status: String = "Ready when you are", val error: String? = null,
     val loginCode: String? = null, val loginUrl: String? = null,
-    val approvals: List<Approval> = emptyList(), val files: List<String> = emptyList()
+    val approvals: List<Approval> = emptyList(), val files: List<String> = emptyList(),
+    val projects: List<Project> = emptyList(), val selectedProjectId: String? = null,
+    val projectLoading: Boolean = false, val appRootPath: String = "",
+    val projectPath: String = "", val workspacePath: String = "", val assetsPath: String = "",
+    val modelOptions: List<AvailableModel> = emptyList(), val selectedModelId: String? = null,
+    val selectedEffortId: String? = null, val modelLoading: Boolean = false
 ) { val chat get() = saved.chats.find { it.id == saved.selected } }
 
 @OptIn(FlowPreview::class)
@@ -24,32 +31,33 @@ class WorkbenchRepository(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutable = MutableStateFlow(WorkbenchState())
     val state: StateFlow<WorkbenchState> = mutable.asStateFlow()
-    private val store = ChatStore(context.filesDir)
+    private val storage = ProjectStorage(File(context.filesDir, "pocket-workbench"), context.filesDir)
     private val rpc = RpcClient(scope)
+    private val preferenceWriteLock = Mutex()
     private var saveEnabled = false
-    private val workspace = File(context.filesDir, "workspace")
     private val binary get() = File(context.applicationInfo.nativeLibraryDir, "libcodex.so")
     val runtimeBundled by lazy { binary.isFile }
-    val workspacePath get() = workspace.absolutePath
+    val workspacePath get() = state.value.workspacePath
 
     init {
         scope.launch {
             try {
-                val saved = withContext(Dispatchers.IO) {
-                    workspace.mkdirs()
-                    store.read()
-                }
-                mutable.update { it.copy(saved = saved, loaded = true) }
+                val snapshot = withContext(Dispatchers.IO) { storage.initialize() }
+                mutable.update { it.withProject(snapshot, storage) }
                 saveEnabled = true
                 refreshFiles()
             } catch (error: Exception) {
-                mutable.update { it.copy(loaded = true, error = "Could not read saved chats. Original data has been preserved; restart the app before creating new chats.") }
+                mutable.update { it.copy(loaded = true, error = "Could not open private project storage. Existing files were preserved. ${error.message ?: "Restart the app after checking storage space."}") }
             }
         }
         scope.launch {
-            state.map { it.saved }.distinctUntilChanged().debounce(600).collect { saved ->
-                if (saveEnabled) try { withContext(Dispatchers.IO) { store.write(saved) } }
-                catch (error: Exception) { showError("Could not save this conversation. Free some storage and try again.") }
+            state.map { current ->
+                if (current.loaded && !current.projectLoading && current.selectedProjectId != null) {
+                    current.selectedProjectId to current.saved
+                } else null
+            }.filterNotNull().distinctUntilChanged().debounce(600).collect { (projectId, saved) ->
+                if (saveEnabled) try { withContext(Dispatchers.IO) { storage.writeChats(projectId, saved) } }
+                catch (error: Exception) { showError("Could not save this project's conversation. Free some storage and try again.") }
             }
         }
         scope.launch {
@@ -64,27 +72,171 @@ class WorkbenchRepository(private val context: Context) {
     }
     fun clearError() = mutable.update { it.copy(error = null) }
     fun showError(message: String) = mutable.update { it.copy(error = message) }
-    fun selectChat(id: String) = mutable.update { it.copy(saved = it.saved.copy(selected = id)) }
+    fun selectChat(id: String) = mutable.update { current ->
+        if (current.saved.chats.any { it.id == id }) current.copy(saved = current.saved.copy(selected = id)) else current
+    }
+    fun renameChat(id: String, title: String) {
+        if (!saveEnabled || state.value.projectLoading) return
+        try {
+            val saved = state.value.saved.renamedChat(id, title)
+            mutable.update { it.copy(saved = saved) }
+        } catch (error: IllegalArgumentException) {
+            showError(error.message ?: "Could not rename conversation.")
+        }
+    }
     fun newChat() {
-        if (!saveEnabled) return
+        if (!saveEnabled || !state.value.loaded || state.value.projectLoading || state.value.activeChat != null) return
         val chat = Chat()
         mutable.update { it.copy(saved = SavedState(listOf(chat) + it.saved.chats, chat.id)) }
     }
-    fun startRuntime() {
-        if (state.value.connected || state.value.connecting) return
-        mutable.update { it.copy(connecting = true, error = null) }
+    fun selectProject(id: String) {
+        val current = state.value
+        if (!canSwitchProject(current)) return showError("Stop the runtime and active task before switching projects.")
+        if (current.selectedProjectId == id) return
+        if (current.projects.none { it.id == id }) return showError("Project no longer exists.")
+        mutable.update { it.copy(projectLoading = true) }
         scope.launch {
             try {
-                val runtimeDir = withContext(Dispatchers.IO) { RuntimeEnvironment.prepare(context) }
-                rpc.connect(binary, File(context.filesDir, "codex-home"), workspace, context.applicationInfo.nativeLibraryDir, runtimeDir)
-                mutable.update { it.copy(connected = true, status = "On-device runtime ready") }
-                readAccount()
-            } catch (error: Exception) { rpc.close(); showError(error.message ?: "Unable to start local runtime") }
-            finally { mutable.update { it.copy(connecting = false) } }
+                val snapshot = withContext(Dispatchers.IO) {
+                    storage.writeChats(current.selectedProjectId!!, current.saved)
+                    storage.selectProject(id)
+                }
+                mutable.update { it.withProject(snapshot, storage) }
+            } catch (error: Exception) {
+                mutable.update { it.copy(projectLoading = false, error = error.message ?: "Could not switch projects.") }
+            }
         }
     }
-    fun stopRuntime() { rpc.close(); mutable.update { it.copy(connected = false, connecting = false, activeChat = null, turnId = null, approvals = emptyList(), status = "Runtime stopped") } }
+    fun createProject(name: String) {
+        val current = state.value
+        if (!canSwitchProject(current)) return showError("Stop the runtime and active task before creating a project.")
+        mutable.update { it.copy(projectLoading = true) }
+        scope.launch {
+            try {
+                val snapshot = withContext(Dispatchers.IO) {
+                    storage.writeChats(current.selectedProjectId!!, current.saved)
+                    storage.createProject(name)
+                }
+                mutable.update { it.withProject(snapshot, storage) }
+            } catch (error: Exception) {
+                mutable.update { it.copy(projectLoading = false, error = error.message ?: "Could not create project.") }
+            }
+        }
+    }
+    fun startRuntime() {
+        val projectId = state.value.selectedProjectId
+        if (!state.value.loaded || state.value.projectLoading || projectId == null || state.value.connected || state.value.connecting) return
+        mutable.update { it.copy(connecting = true, modelLoading = true, error = null) }
+        scope.launch {
+            try {
+                val runtimeDir = withContext(Dispatchers.IO) { RuntimeEnvironment.prepare(context, storage.runtimeDirectory) }
+                rpc.connect(binary, storage.codexHome(projectId), storage.workspace(projectId), context.applicationInfo.nativeLibraryDir, runtimeDir)
+                mutable.update { it.copy(connected = true, status = "On-device runtime ready") }
+                try {
+                    refreshModelOptions(projectId)
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    clearUnavailableModels(projectId)
+                    showError(error.message ?: "Could not load models supported by this runtime.")
+                }
+                readAccount()
+            } catch (error: Exception) {
+                rpc.close()
+                mutable.update { it.copy(connected = false, modelLoading = false) }
+                showError(error.message ?: "Unable to start local runtime")
+            } finally { mutable.update { it.copy(connecting = false) } }
+        }
+    }
+    fun selectModel(modelId: String) {
+        val current = state.value
+        if (!current.connected || current.activeChat != null || current.modelLoading) return
+        val model = current.modelOptions.firstOrNull { it.id == modelId } ?: return showError("That model is not available from the runtime.")
+        persistModelPreference(current, resolveModelPreference(
+            current.modelOptions,
+            ModelPreference(model.id, current.selectedEffortId)
+        ))
+    }
+    fun selectReasoningEffort(effortId: String) {
+        val current = state.value
+        if (!current.connected || current.activeChat != null || current.modelLoading) return
+        val model = current.modelOptions.firstOrNull { it.id == current.selectedModelId }
+            ?: return showError("Select an available model first.")
+        if (model.reasoningOptions.none { it.id == effortId }) return showError("That reasoning level is not supported by this model.")
+        persistModelPreference(current, ModelPreference(model.id, effortId))
+    }
+    private fun persistModelPreference(current: WorkbenchState, preference: ModelPreference) {
+        val projectId = current.selectedProjectId ?: return
+        mutable.update {
+            if (it.selectedProjectId == projectId) it.copy(
+                selectedModelId = preference.modelId,
+                selectedEffortId = preference.effortId
+            ) else it
+        }
+        scope.launch {
+            try {
+                preferenceWriteLock.withLock {
+                    withContext(Dispatchers.IO) { storage.writeModelPreference(projectId, preference) }
+                }
+            } catch (error: Exception) {
+                showError(error.message ?: "Could not save this project's model preference.")
+            }
+        }
+    }
+    private suspend fun loadAvailableModels(): List<AvailableModel> {
+        val models = ArrayList<AvailableModel>()
+        val visitedCursors = HashSet<String>()
+        var cursor: String? = null
+        do {
+            val params = JSONObject().put("limit", 100)
+            cursor?.let { params.put("cursor", it) }
+            val result = rpc.request("model/list", params)
+            models += ModelCatalogCodec.decode(result)
+            cursor = result.optionalString("nextCursor")
+            if (cursor != null) check(visitedCursors.add(cursor)) { "The runtime returned a repeated model-list cursor." }
+            check(models.size <= 2_000) { "The runtime advertised too many models." }
+        } while (cursor != null)
+        return models
+    }
+    private suspend fun refreshModelOptions(projectId: String) {
+        val models = loadAvailableModels()
+        val saved = withContext(Dispatchers.IO) { storage.projectPreferences(projectId).read() }
+        val preference = resolveModelPreference(models, saved)
+        mutable.update {
+            if (it.selectedProjectId == projectId) it.copy(
+                modelOptions = models,
+                selectedModelId = preference.modelId,
+                selectedEffortId = preference.effortId,
+                modelLoading = false
+            ) else it
+        }
+    }
+    private fun reloadModelOptions() {
+        val current = state.value
+        val projectId = current.selectedProjectId ?: return
+        if (!current.connected || current.modelLoading) return
+        mutable.update { if (it.selectedProjectId == projectId) it.copy(modelLoading = true) else it }
+        scope.launch {
+            try { refreshModelOptions(projectId) }
+            catch (error: Exception) {
+                if (error is CancellationException) throw error
+                clearUnavailableModels(projectId)
+                showError(error.message ?: "Could not refresh available models.")
+            }
+        }
+    }
+    private fun clearUnavailableModels(projectId: String) {
+        mutable.update {
+            if (it.selectedProjectId == projectId) it.copy(
+                modelLoading = false,
+                modelOptions = emptyList(),
+                selectedModelId = null,
+                selectedEffortId = null
+            ) else it
+        }
+    }
+    fun stopRuntime() { rpc.close(); mutable.update { it.copy(connected = false, connecting = false, modelLoading = false, activeChat = null, turnId = null, approvals = emptyList(), status = "Runtime stopped") } }
     suspend fun checkRuntime(): String {
+        val workspace = requireNotNull(state.value.selectedProjectId?.let(storage::workspace)) { "No project is selected." }
         val result = rpc.request("command/exec", JSONObject()
             .put("command", JSONArray().put("/system/bin/sh").put("-c").put("printf pocket-runtime-ok"))
             .put("cwd", workspace.absolutePath)
@@ -109,7 +261,9 @@ class WorkbenchRepository(private val context: Context) {
     }
     fun signOut() = scope.launch {
         if (state.value.activeChat != null) { showError("Stop the current task before signing out."); return@launch }
-        try { rpc.request("account/logout"); mutable.update { it.copy(account = null, loginCode = null, loginUrl = null) } }
+        try { rpc.request("account/logout");         mutable.update {
+            it.copy(account = null, loginCode = null, loginUrl = null, modelOptions = emptyList(), selectedModelId = null, selectedEffortId = null)
+        } }
         catch (error: Exception) { showError(error.message ?: "Sign-out failed") }
     }
     fun send(text: String): Boolean {
@@ -119,6 +273,7 @@ class WorkbenchRepository(private val context: Context) {
         }
         if (state.value.chat == null) newChat()
         val chat = state.value.chat ?: return false
+        val workspacePath = state.value.workspacePath
         val message = Message(role = "user", text = text.trim())
         updateChat(chat.id) { it.copy(title = if (it.messages.isEmpty()) text.trim().take(48) else it.title, messages = it.messages + message) }
         mutable.update { it.copy(activeChat = chat.id, status = "Starting task…") }
@@ -126,12 +281,19 @@ class WorkbenchRepository(private val context: Context) {
             try {
                 val threadId = if (chat.threadId == null) {
                     // Keep the strict upstream sandbox. Do not silently disable it if Android lacks support.
-                    val response = rpc.request("thread/start", JSONObject().put("cwd", workspace.absolutePath).put("approvalPolicy", "on-request").put("sandbox", "workspace-write"))
+                    val response = rpc.request("thread/start", JSONObject().put("cwd", workspacePath).put("approvalPolicy", "on-request").put("sandbox", "workspace-write"))
                     response.getJSONObject("thread").getString("id").also { id -> updateChat(chat.id) { it.copy(threadId = id) } }
                 } else {
                     rpc.request("thread/resume", JSONObject().put("threadId", chat.threadId)); chat.threadId
                 }
-                val result = rpc.request("turn/start", JSONObject().put("threadId", threadId).put("input", JSONArray().put(JSONObject().put("type", "text").put("text", text))))
+                val latest = state.value
+                val selectedModel = latest.modelOptions.firstOrNull { it.id == latest.selectedModelId }
+                val params = JSONObject().put("threadId", threadId)
+                    .put("input", JSONArray().put(JSONObject().put("type", "text").put("text", text)))
+                modelTurnParameters(selectedModel, latest.selectedEffortId).let { selection ->
+                    selection.keys().forEach { key -> params.put(key, selection.get(key)) }
+                }
+                val result = rpc.request("turn/start", params)
                 if (state.value.activeChat == chat.id) mutable.update { it.copy(turnId = result.getJSONObject("turn").getString("id"), status = "Working on your phone") }
             } catch (error: Exception) {
                 mutable.update { it.copy(activeChat = null, turnId = null, status = "Task could not start") }
@@ -163,11 +325,15 @@ class WorkbenchRepository(private val context: Context) {
             return
         }
         when (method) {
-            "runtime/disconnected" -> mutable.update { it.copy(connected = false, activeChat = null, turnId = null, approvals = emptyList(), status = "Runtime stopped") }
-            "account/updated" -> try { readAccount() } catch (error: Exception) { showError("Could not refresh account") }
+            "runtime/disconnected" -> mutable.update { it.copy(connected = false, modelLoading = false, activeChat = null, turnId = null, approvals = emptyList(), status = "Runtime stopped") }
+            "account/updated" -> try {
+                readAccount()
+                reloadModelOptions()
+            } catch (error: Exception) { showError("Could not refresh account") }
             "account/login/completed" -> {
                 mutable.update { it.copy(loginCode = null, loginUrl = null) }
                 if (!params.optBoolean("success")) showError(params.optString("error", "Sign-in failed"))
+                else reloadModelOptions()
             }
             "item/agentMessage/delta" -> {
                 val chat = state.value.saved.chats.find { it.threadId == params.optString("threadId") } ?: return
@@ -196,34 +362,80 @@ class WorkbenchRepository(private val context: Context) {
         }
     }
     private fun updateChat(id: String, change: (Chat) -> Chat) = mutable.update { state -> state.copy(saved = state.saved.copy(chats = state.saved.chats.map { if (it.id == id) change(it) else it })) }
-    fun refreshFiles() = scope.launch {
-        val files = withContext(Dispatchers.IO) { workspace.listFiles()?.filter { it.isFile }?.map { it.name }?.sorted().orEmpty() }
-        mutable.update { it.copy(files = files) }
+    fun refreshFiles() {
+        val projectId = state.value.selectedProjectId ?: return
+        val projectWorkspace = storage.workspace(projectId)
+        scope.launch {
+            val files = withContext(Dispatchers.IO) { projectWorkspace.listFiles()?.filter { it.isFile }?.map { it.name }?.sorted().orEmpty() }
+            mutable.update { if (it.selectedProjectId == projectId) it.copy(files = files) else it }
+        }
     }
     suspend fun readFile(name: String): String = withContext(Dispatchers.IO) {
+        val workspace = selectedWorkspace()
         val file = File(workspace, name)
         require(file.canonicalFile.parentFile == workspace.canonicalFile) { "File outside workspace" }
         require(file.length() <= 256_000) { "This file is too large for the preview (250 KB limit)." }
         file.readText()
     }
-    fun createNote(name: String, content: String) = scope.launch {
-        try {
-            require(name.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,79}"))) { "Use a simple filename, such as notes.md" }
-            withContext(Dispatchers.IO) {
-                val file = File(workspace, name)
-                check(file.createNewFile()) { "A file with that name already exists" }
-                file.writeText(content)
-            }
-            refreshFiles()
-        } catch (error: Exception) { showError(error.message ?: "Could not create file") }
+    fun createNote(name: String, content: String) {
+        val workspace = selectedWorkspaceOrNull() ?: return showError("Wait for the selected project to finish loading.")
+        scope.launch {
+            try {
+                require(name.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,79}"))) { "Use a simple filename, such as notes.md" }
+                withContext(Dispatchers.IO) {
+                    val file = File(workspace, name)
+                    check(file.createNewFile()) { "A file with that name already exists" }
+                    file.writeText(content)
+                }
+                refreshFiles()
+            } catch (error: Exception) { showError(error.message ?: "Could not create file") }
+        }
     }
-    suspend fun saveFile(name: String, original: String, content: String) = withContext(Dispatchers.IO) {
-        val file = File(workspace, name)
-        require(file.canonicalFile.parentFile == workspace.canonicalFile) { "File outside workspace" }
-        check(file.isFile && file.readText() == original) { "The file changed since you opened it. Reopen it before saving." }
-        val atomic = android.util.AtomicFile(file)
-        val output = atomic.startWrite()
-        try { output.write(content.toByteArray()); atomic.finishWrite(output) }
-        catch (error: Exception) { atomic.failWrite(output); throw error }
+    suspend fun saveFile(name: String, original: String, content: String) {
+        val workspace = selectedWorkspace()
+        withContext(Dispatchers.IO) {
+            val file = File(workspace, name)
+            require(file.canonicalFile.parentFile == workspace.canonicalFile) { "File outside workspace" }
+            check(file.isFile && file.readText() == original) { "The file changed since you opened it. Reopen it before saving." }
+            val atomic = android.util.AtomicFile(file)
+            val output = atomic.startWrite()
+            try { output.write(content.toByteArray()); atomic.finishWrite(output) }
+            catch (error: Exception) { atomic.failWrite(output); throw error }
+        }
+    }
+
+    private fun selectedWorkspace(): File =
+        selectedWorkspaceOrNull() ?: throw IllegalStateException("Wait for the selected project to finish loading.")
+
+    private fun selectedWorkspaceOrNull(): File? =
+        state.value.selectedProjectId?.takeIf { state.value.loaded && !state.value.projectLoading }?.let(storage::workspace)
+
+    private fun canSwitchProject(current: WorkbenchState): Boolean {
+        if (!saveEnabled || !current.loaded || current.projectLoading) return false
+        if (current.connected || current.connecting || current.activeChat != null) return false
+        return true
+    }
+
+    private fun WorkbenchState.withProject(snapshot: ProjectSnapshot, storage: ProjectStorage): WorkbenchState {
+        val path = storage.projectDirectory(snapshot.project.id).absolutePath
+        return copy(
+            saved = snapshot.saved,
+            loaded = true,
+            projects = snapshot.catalog.projects,
+            selectedProjectId = snapshot.project.id,
+            projectLoading = false,
+            modelOptions = emptyList(),
+            selectedModelId = snapshot.modelPreference.modelId,
+            selectedEffortId = snapshot.modelPreference.effortId,
+            modelLoading = false,
+            account = null,
+            loginCode = null,
+            loginUrl = null,
+            appRootPath = storage.root.absolutePath,
+            projectPath = path,
+            workspacePath = storage.workspace(snapshot.project.id).absolutePath,
+            assetsPath = storage.assets(snapshot.project.id).absolutePath,
+            files = snapshot.files
+        )
     }
 }

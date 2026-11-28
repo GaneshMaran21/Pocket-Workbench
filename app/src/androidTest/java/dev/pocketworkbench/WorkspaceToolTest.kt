@@ -71,7 +71,7 @@ class WorkspaceToolTest {
         val client = RpcClient(scope)
         try {
             client.connect(File(context.applicationInfo.nativeLibraryDir, "libcodex.so"), home, workspace,
-                context.applicationInfo.nativeLibraryDir, RuntimeEnvironment.prepare(context))
+                context.applicationInfo.nativeLibraryDir, RuntimeEnvironment.prepare(context, File(context.filesDir, "pocket-workbench/runtime")))
             val events = StringBuilder()
             val finished = scope.async {
                 withTimeout(90_000) {
