@@ -49,14 +49,17 @@ class ProjectStorageTest {
             assertFalse(File(storage.workspace(second.project.id), "src/main.kt").exists())
             storage.chatStore(second.project.id).write(SavedState(listOf(Chat("second-chat", "New project chat")), "second-chat"))
             storage.writeModelPreference(second.project.id, ModelPreference("model-second", "high"))
+            storage.writeToolPackages(second.project.id, setOf("golang", "git"))
 
             assertTrue(File(appRoot, "projects.json").renameTo(File(appRoot, "projects.json.bak")))
             val reopened = ProjectStorage(appRoot, legacy).initialize()
             assertEquals(second.project.id, reopened.project.id)
             assertEquals(listOf("second-chat"), reopened.saved.chats.map { it.id })
             assertEquals(ModelPreference("model-second", "high"), reopened.modelPreference)
+            assertEquals(setOf("golang", "git"), reopened.toolPackages)
             assertEquals("legacy-chat", storage.selectProject("default").saved.chats.single().id)
             assertEquals(ModelPreference(), storage.selectProject("default").modelPreference)
+            assertEquals(setOf("git", "python", "nodejs-lts"), storage.selectProject("default").toolPackages)
         } finally {
             testRoot.deleteRecursively()
         }

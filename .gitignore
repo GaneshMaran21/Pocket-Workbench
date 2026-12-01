@@ -6,3 +6,4 @@ local.properties
 .idea/
 app/src/main/jniLibs/
 artifacts/*.apk
+app/src/main/assets/toolchains/

@@ -1,6 +1,7 @@
 package dev.pocketworkbench.data
 
 import android.util.AtomicFile
+import dev.pocketworkbench.runtime.DevelopmentToolCatalog
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -15,7 +16,8 @@ data class ProjectSnapshot(
     val project: Project,
     val saved: SavedState,
     val modelPreference: ModelPreference,
-    val files: List<String>
+    val files: List<String>,
+    val toolPackages: Set<String> = DevelopmentToolCatalog.defaultPackages
 )
 
 object ProjectCatalogCodec {
@@ -97,7 +99,7 @@ class ProjectStorage(val root: File, private val legacyRoot: File) {
         val saved = chatStore(project.id).read()
         val updated = current.copy(selectedProjectId = id)
         if (updated != current) writeCatalog(updated)
-        return ProjectSnapshot(updated, project, saved, projectPreferences(project.id).read(), listProjectFiles(project.id))
+        return ProjectSnapshot(updated, project, saved, projectPreferences(project.id).read(), listProjectFiles(project.id), readToolPackages(project.id))
     }
 
     fun projectDirectory(id: String): File {
@@ -114,6 +116,30 @@ class ProjectStorage(val root: File, private val legacyRoot: File) {
     fun writeModelPreference(id: String, preference: ModelPreference) = projectPreferences(id).write(preference)
     @Synchronized
     fun writeChats(id: String, saved: SavedState) = chatStore(id).write(saved)
+
+    @Synchronized
+    fun readToolPackages(id: String): Set<String> {
+        val file = AtomicFile(File(projectDirectory(id), "tools.json"))
+        if (!atomicFileHasData(file)) return DevelopmentToolCatalog.defaultPackages
+        val json = JSONObject(file.openRead().bufferedReader().use { it.readText() })
+        require(json.getInt("version") == 1) { "Unsupported project tools format." }
+        val packages = json.getJSONArray("packages")
+        return (0 until packages.length()).map { packages.getString(it) }.toSet()
+    }
+
+    @Synchronized
+    fun writeToolPackages(id: String, packages: Set<String>) {
+        require(packages.size <= 500 && packages.all { it.matches(Regex("[a-z0-9][a-z0-9+.-]{0,79}")) }) { "Invalid development package name." }
+        val file = AtomicFile(File(projectDirectory(id), "tools.json"))
+        val stream = file.startWrite()
+        try {
+            stream.write(JSONObject().put("version", 1).put("packages", JSONArray(packages.sorted())).toString().toByteArray())
+            file.finishWrite(stream)
+        } catch (error: Exception) {
+            file.failWrite(stream)
+            throw error
+        }
+    }
     val runtimeDirectory: File get() = File(root, "runtime")
     val settingsFile: File get() = File(root, "settings.json")
 
@@ -140,7 +166,7 @@ class ProjectStorage(val root: File, private val legacyRoot: File) {
     }
 
     private fun snapshot(catalog: ProjectCatalog, project: Project): ProjectSnapshot =
-        ProjectSnapshot(catalog, project, chatStore(project.id).read(), projectPreferences(project.id).read(), listProjectFiles(project.id))
+        ProjectSnapshot(catalog, project, chatStore(project.id).read(), projectPreferences(project.id).read(), listProjectFiles(project.id), readToolPackages(project.id))
 
     private fun listProjectFiles(id: String): List<String> =
         workspace(id).listFiles()?.filter { it.isFile }?.map { it.name }?.sorted().orEmpty()

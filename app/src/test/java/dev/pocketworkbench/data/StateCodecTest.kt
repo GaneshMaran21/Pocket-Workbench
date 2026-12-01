@@ -8,6 +8,19 @@ class StateCodecTest {
         val state = SavedState(listOf(Chat("one", "Hello ✨", listOf(Message("m", "user", "```kotlin\nval s = \"hello\"\n```")), "thread-1")), "one")
         assertEquals(state, StateCodec.decode(StateCodec.encode(state)))
     }
+    @Test fun preservesActivityAndReadsLegacyMessages() {
+        val activity = Message("tool-1", "activity", "src/app.kt", "File changes", "Completed")
+        val state = SavedState(listOf(Chat(id = "chat", messages = listOf(activity))), "chat")
+        assertEquals(state, StateCodec.decode(StateCodec.encode(state)))
+        val legacy = """{"version":1,"chats":[{"id":"chat","title":"Old chat","messages":[{"id":"msg","role":"user","text":"Hello"}]}],"selected":"chat"}"""
+        assertEquals(Message("msg", "user", "Hello"), StateCodec.decode(legacy).chats.single().messages.single())
+    }
+    @Test fun preservesAttachmentMetadataInConversation() {
+        val attachment = Attachment("screenshot.png", "attachments/id/screenshot.png", "image/png", 1024)
+        val message = Message("msg", "user", "Review this", attachments = listOf(attachment))
+        val state = SavedState(listOf(Chat(id = "chat", messages = listOf(message))), "chat")
+        assertEquals(state, StateCodec.decode(StateCodec.encode(state)))
+    }
     @Test fun restoresUnconnectedDraftWithoutInventingThread() {
         val state = SavedState(listOf(Chat(id = "draft")), "draft")
         assertNull(StateCodec.decode(StateCodec.encode(state)).chats.single().threadId)

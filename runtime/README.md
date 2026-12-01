@@ -4,7 +4,7 @@ The lockfiles pin the official Termux repository archives used by this developme
 
 Included: Codex 0.172.0, libc++, OpenSSL, zlib, and the CA certificate bundle. Native executables and libraries are placed in the APK's ABI-specific native-code directory; versioned shared-library aliases and runtime state are kept in app-private storage.
 
-The initial runtime uses Android's `/system/bin/sh`, disables the separate Code Mode host, and retains the requested Codex workspace sandbox policy. Android app sandbox isolation is present; equivalent enforcement of every desktop Codex sandbox rule has not been established. Git, Node, Python, and compilers are not bundled.
+The initial runtime uses Android's `/system/bin/sh`, disables the separate Code Mode host, and retains the requested Codex workspace sandbox policy. Android app sandbox isolation is present; equivalent enforcement of every desktop Codex sandbox rule has not been established. An optional Git, Node.js, Python, npm and pip bundle can be prepared separately as described in [Development toolchains](TOOLCHAINS.md). Compilers and native-extension builds are not bundled.
 
 Reproduce payload preparation from the repository root:
 

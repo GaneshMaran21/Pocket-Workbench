@@ -14,14 +14,18 @@ class RpcClient(private val scope: CoroutineScope) {
     val events = Channel<JSONObject>(128)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JSONObject>>()
     private val sequence = AtomicLong()
+    private val generation = AtomicLong()
+    private val connectionLock = Any()
+    fun isCurrentEvent(event: JSONObject): Boolean = event.optLong("_connectionGeneration", -1) == generation.get()
     private val writerLock = Mutex()
     @Volatile private var process: Process? = null
     private var readerJob: Job? = null
 
-    suspend fun connect(executable: File, home: File, workspace: File, libraryDir: String, runtimeDir: File) = withContext(Dispatchers.IO) {
+    suspend fun connect(executable: File, home: File, workspace: File, libraryDir: String, runtimeDir: File, toolchains: PreparedToolchains? = null) = withContext(Dispatchers.IO) {
         check(process == null) { "Runtime already started" }
         require(executable.isFile) { "This preview does not contain a validated Android Codex runtime yet." }
         home.mkdirs(); workspace.mkdirs()
+        val connectionGeneration = generation.incrementAndGet()
         val child = ProcessBuilder(executable.absolutePath,
             "-c", "features.code_mode.enabled=true",
             "-c", "features.code_mode_host.enabled=true", "app-server").directory(workspace).apply {
@@ -32,8 +36,17 @@ class RpcClient(private val scope: CoroutineScope) {
             environment()["LD_LIBRARY_PATH"] = "${runtimeDir.absolutePath}:$libraryDir"
             environment()["SSL_CERT_FILE"] = File(runtimeDir, "cert.pem").absolutePath
             environment()["SSL_CERT_DIR"] = "/system/etc/security/cacerts"
+            toolchains?.let {
+                environment().putAll(it.environment(home, workspace, File(runtimeDir, "cert.pem"), environment()["PATH"]))
+            }
         }.start()
-        process = child
+        synchronized(connectionLock) {
+            if (generation.get() != connectionGeneration) {
+                child.destroy()
+                throw CancellationException("Runtime start cancelled")
+            }
+            process = child
+        }
         // Drain stderr without exposing account credentials or flooding the UI.
         scope.launch(Dispatchers.IO) {
             try { child.errorStream.bufferedReader().use { reader -> while (reader.readLine() != null) { } } }
@@ -49,18 +62,18 @@ class RpcClient(private val scope: CoroutineScope) {
                             val request = pending.remove(event.getLong("id"))
                             if (event.has("error")) request?.completeExceptionally(IllegalStateException(event.getJSONObject("error").optString("message", "Runtime request failed")))
                             else request?.complete(event.optJSONObject("result") ?: JSONObject())
-                        } else events.send(event)
+                        } else if (generation.get() == connectionGeneration) events.send(event.put("_connectionGeneration", connectionGeneration))
                     }
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
             } finally {
-                if (process === child) {
+                if (process === child && generation.get() == connectionGeneration) {
                     process = null
                     child.destroy()
                     val error = IllegalStateException("The local runtime stopped. Saved conversations are still available.")
                     pending.values.forEach { it.completeExceptionally(error) }; pending.clear()
-                    events.send(JSONObject().put("method", "runtime/disconnected"))
+                    events.send(JSONObject().put("method", "runtime/disconnected").put("_connectionGeneration", connectionGeneration))
                 }
             }
         }
@@ -68,12 +81,12 @@ class RpcClient(private val scope: CoroutineScope) {
         send(JSONObject().put("method", "initialized"))
     }
 
-    suspend fun request(method: String, params: JSONObject = JSONObject()): JSONObject {
+    suspend fun request(method: String, params: JSONObject = JSONObject(), timeoutMs: Long = 45_000L): JSONObject {
         val id = sequence.incrementAndGet(); val response = CompletableDeferred<JSONObject>()
         pending[id] = response
         return try {
             send(JSONObject().put("id", id).put("method", method).put("params", params))
-            withTimeout(45_000) { response.await() }
+            withTimeout(timeoutMs) { response.await() }
         } finally { pending.remove(id) }
     }
     suspend fun reply(id: Any, result: JSONObject) = send(JSONObject().put("id", id).put("result", result))
@@ -86,8 +99,12 @@ class RpcClient(private val scope: CoroutineScope) {
         }
     }
     fun close() {
-        val child = process
-        process = null
+        val child = synchronized(connectionLock) {
+            generation.incrementAndGet()
+            val previous = process
+            process = null
+            previous
+        }
         readerJob?.cancel(); readerJob = null
         child?.destroy()
         pending.values.forEach { it.completeExceptionally(IllegalStateException("Runtime stopped")) }; pending.clear()

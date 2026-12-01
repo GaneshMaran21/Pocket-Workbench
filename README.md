@@ -1,6 +1,6 @@
 # Pocket Workbench for Android
 
-A native Kotlin / Jetpack Compose Android app designed for an on-phone coding agent. No remote desktop, Windows host, WebView, or Termux app is required by the UI.
+A native Kotlin / Jetpack Compose Android app designed for an on-phone coding agent. The chat and workspace are native Compose screens. A WebView is used for local website previews. No desktop host or separate Termux app is required.
 
 ## Current status
 
@@ -13,21 +13,29 @@ Implemented:
 - A private app data root with a project catalog, global settings, and isolated project folders for chats, workspace files, assets, and Codex authentication/runtime state.
 - Runtime-advertised model and reasoning-effort selectors; each project's choice is saved locally and applied to new turns only.
 - First-launch migration of existing local conversations, workspace files, and Codex home into a default project; original files are retained as a safety copy.
-- Prompt suggestions, draft retention when sending is unavailable, selectable messages, fenced code rendering, and copy controls.
+- Prompt suggestions, separate unsent drafts for conversations, selectable Markdown responses (headings, lists, quotes, tables, emphasis, links), fenced code rendering, and copy controls.
+- Android document-picker attachments are copied into the selected project workspace. PNG, JPEG and WebP images use the app-server local-image input; other documents are referenced by project-relative paths. File selection is limited to five attachments of 10 MB each per message. Imported copies remain in the workspace if detached from a draft.
 - Local conversation persistence using atomic writes on an IO dispatcher.
-- Local file creation and text preview, with filename validation and preview size limits.
+- Nested workspace browsing, folder and file creation, and a full-screen UTF-8 code editor with up to six tabs per project, basic syntax highlighting, line numbers, search/replace, undo/redo, and conflict-checked atomic saves (250 KB file limit). Unsaved editor tabs survive Activity recreation and project switching.
+- Project settings for AGENTS.md, project-local skill creation and runtime skill discovery/enablement, local Node/Python MCP server configuration, and Git status, clone, branch, staging, commit and HTTPS remote operations. Git/MCP depend on the optional native tool bundle and require real device/protocol validation.
+- In-flight follow-ups through turn/steer, plan events, agent questions and inline Codex reviews of uncommitted workspace changes.
+- Visual change review for Codex file-change items and aggregate turn diffs, with additions/removals and line numbers. Proposed changes can be reviewed when the matching file-change approval is available. Manual unsaved edits can be compared to the saved version.
 - Local stdio JSON-RPC client for the Codex app-server protocol, request timeouts, error handling, streamed messages, and explicit command/file approval UI.
 - Bundled Codex 0.172.0 for ARM64 phones and x86-64 emulators, sourced from the official Termux package repository with pinned SHA-256 checksums. The app does not depend on a Termux installation.
 - Device-code sign-in through the local engine. The app does not collect a password or import desktop credentials.
-- Foreground service scaffolding with an explicit stop notification. Android background survival has not been validated.
+- Foreground service with task-aware notifications, bounded wake locks during active work, and explicit stop. Once enabled, the engine reconnects when the app opens again. Conversational drafts, active-turn markers, interrupted-session notices and recent task logs persist locally. Interrupted commands are not automatically restarted. Streaming updates are batched and progress is checkpointed periodically. Android background survival and battery usage still require device validation.
+- Run and preview screen with nested working folders, npm scripts, Python tests and ASGI servers, optional Go/Rust/CMake/Gradle/Maven build actions, custom tasks, bounded live logs, cancellation and loopback readiness checks. Static HTML and locally served websites open in a dedicated browser view. Build scripts and interpreters must be compatible with the packaged Android tools.
+- Optional Android-native Git, Python, Node.js LTS, npm and pip bundle preparation, project-specific tool selections, a searchable development-tool manager, dependency installation through npm/pip, and project manifest recommendations. The bundle must be staged before building and its native runtime behavior must be validated on Android. See [Development toolchains](runtime/TOOLCHAINS.md).
 
 Not yet implemented or verified:
 
 - End-to-end account login, model-backed command execution, and recovery from process death.
-- Full development toolchains such as Git, Node, Python, and compilers. Android's system shell is available; this is not a desktop Linux environment.
+- End-to-end verification of the optional Git, Python, Node.js, npm and pip bundle. Native-extension compilation, desktop-only binaries, and full compiler toolchains are not yet supported.
 - Code Mode helper integration. This initial runtime uses the supported configuration to disable Code Mode and its separate helper; classic agent tools remain the integration target.
 - Sync of desktop or ChatGPT account history. Conversations in this app are local.
-- Full IDE functionality, arbitrary folder import, recursive file browser, and diff review.
+- Full IDE functionality, arbitrary folder import, advanced language-server features, GitHub account authentication, pull requests, and plugin/connector marketplace integration.
+- Dedicated PDF/office-document text extraction and real-model attachment handling tests.
+- End-to-end local build, task cancellation, multi-server and WebView compatibility tests. Static previews use project-specific virtual origins; live servers use explicitly selected loopback ports.
 - Measured performance on the user's Samsung phone. No claim of zero lag is made.
 
 ## Build
@@ -73,7 +81,7 @@ App data is kept under `filesDir/pocket-workbench/`. The project catalog and app
 
 The model picker queries the local app-server's `model/list` response after the runtime starts. It shows only non-hidden models and reasoning efforts advertised for the signed-in account; selections are sent as the app-server `turn/start` `model` and `effort` parameters. Per-project settings are saved in that project's `settings.json`. A selection affects new turns, not turns already in progress.
 
-On upgrade, the first initialization copies the prior app-wide conversations, workspace, and Codex home into a default `My Project`. The source files are not deleted; the project catalog is committed only after the copy completes, so an interrupted migration can be retried without losing the originals. Project switching is disabled while the runtime or a task is active to prevent writes from crossing project boundaries.
+On upgrade, the first initialization copies the prior app-wide conversations, workspace, and Codex home into a default `My Project`. The source files are not deleted; the project catalog is committed only after the copy completes, so an interrupted migration can be retried without losing the originals. While the agent is idle, switching projects automatically reconnects the running local engine to the selected project. Switching is disabled during active tasks, sign-in, and connection setup. Authentication remains project-specific.
 
 The next release gate is a real-device test that completes supported device-code authentication, runs a model-backed task, reads/writes a test workspace, exercises approvals, and recovers gracefully from background termination. Emulator-only checks do not establish that these workflows are reliable on every phone.
 
