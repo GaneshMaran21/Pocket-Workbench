@@ -65,13 +65,43 @@ class WorkbenchSmokeTest {
         compose.onNodeWithText("Create file").performClick()
         compose.waitUntil(5_000) { compose.onAllNodes(hasText("test-", substring = true)).fetchSemanticsNodes().isNotEmpty() }
         compose.onAllNodes(hasText("test-", substring = true)).onLast().performClick()
-        compose.onNodeWithText("My local project brief").assertIsDisplayed()
-        compose.onNodeWithText("Edit file").performClick()
-        compose.onNode(hasSetTextAction()).performTextReplacement("Updated project brief")
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("code-editor").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("code-editor").assertTextContains("My local project brief", substring = true)
+        compose.onNodeWithTag("code-editor").performTextReplacement("Updated project brief")
         compose.onNodeWithText("Save changes").performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithText("Save changes").fetchSemanticsNodes().isEmpty() }
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("  • Saved").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Back to workspace").performClick()
         compose.onNodeWithText(filename).performClick()
-        compose.onNodeWithText("Updated project brief").assertIsDisplayed()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("code-editor").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("code-editor").assertTextContains("Updated project brief", substring = true)
+    }
+
+    @Test fun browsesNestedFilesAndKeepsStoragePathsInDetails() {
+        val repository = (compose.activity.application as WorkbenchApp).repository
+        compose.waitUntil(5_000) { repository.state.value.loaded }
+        val workspace = File(repository.workspacePath)
+        val folder = File(workspace, "nested-${System.currentTimeMillis()}").apply { mkdirs() }
+        File(folder, "example.txt").writeText("Nested project file")
+        try {
+            compose.onNodeWithText("Workspace").performClick()
+            compose.onNodeWithContentDescription("Storage details").performClick()
+            compose.onNodeWithText(workspace.absolutePath).assertIsDisplayed()
+            compose.onNodeWithText("Done").performClick()
+            compose.onNodeWithText(workspace.absolutePath).assertDoesNotExist()
+            compose.onNodeWithContentDescription("Refresh files").performClick()
+            compose.waitUntil(5_000) { compose.onAllNodesWithText(folder.name).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText(folder.name).performClick()
+            compose.waitUntil(5_000) { compose.onAllNodesWithText("example.txt").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("example.txt").performClick()
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("code-editor").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("code-editor").assertTextContains("Nested project file", substring = true)
+            compose.onNodeWithContentDescription("Back to workspace").performClick()
+            compose.onNodeWithContentDescription("Parent folder").performClick()
+            compose.waitUntil(5_000) { compose.onAllNodesWithText(folder.name).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText(folder.name).assertIsDisplayed()
+        } finally {
+            folder.deleteRecursively()
+        }
     }
 
     @Test fun appearanceSwitchesAndSurvivesRecreation() {
